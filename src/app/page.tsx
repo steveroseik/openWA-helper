@@ -1,27 +1,30 @@
 "use client";
 
-import { parsePhoneInput } from "@/lib/phone-parser";
+import { parsePhoneInput, toWid } from "@/lib/phone-parser";
+import {
+  createOperationReporter,
+  estimateRemaining,
+  formatDuration,
+  OperationResult,
+  readOperationStream
+} from "@/lib/operation-progress";
 import {
   MEMBER_ADD_INTERVAL_MS_DEFAULT,
   MEMBER_ADD_INTERVAL_MS_MIN,
-  MEMBER_BATCH_MAX,
+  MEMBER_BATCH_WARNING_THRESHOLD,
   MESSAGE_SEND_INTERVAL_MS_DEFAULT,
   MESSAGE_SEND_INTERVAL_MS_MIN,
   parseIntervalMs
 } from "@/lib/safety";
 import {
+  CompletedOperationLogEntry,
   OpenWAGroup,
   OpenWASession,
   OperationDetails,
+  OperationProgressEvent,
   ParsedPhonePreview
 } from "@/lib/types";
-import { useEffect, useState } from "react";
-
-type ResultState = {
-  type: "success" | "error";
-  message: string;
-  details?: OperationDetails;
-};
+import { useEffect, useRef, useState } from "react";
 
 async function readJson(response: Response) {
   const payload = await response.json().catch(() => ({}));
@@ -111,47 +114,120 @@ function PreviewSection({ preview }: { preview: ParsedPhonePreview }) {
   );
 }
 
-function buildPendingDetails(phones: string[]): OperationDetails {
-  return {
-    attempted: phones,
-    added: [],
-    failed: [],
-    log: phones.map((phone) => ({
-      phone,
-      wid: `${phone}@c.us`,
-      status: "pending" as const,
-      message: "Queued for processing."
-    }))
-  };
-}
-
-function updatePendingEntry(
-  details: OperationDetails,
-  phone: string,
-  status: "pending" | "success" | "error",
-  message: string
+async function runRecipientBatch(
+  phones: string[],
+  intervalMs: number,
+  endpoint: string,
+  buildBody: (phone: string) => object,
+  processingMessage: string,
+  report: (event: OperationProgressEvent) => void
 ) {
-  return {
-    ...details,
-    log: details.log.map((entry) =>
-      entry.phone === phone
-        ? {
-            ...entry,
-            status,
-            message
-          }
-        : entry
-    )
-  };
+  for (const [index, phone] of phones.entries()) {
+    if (index > 0 && intervalMs > 0) {
+      report({ type: "waiting", phone, delayMs: intervalMs });
+      await sleep(intervalMs);
+    }
+
+    report({ type: "processing", phone, message: processingMessage });
+    const startedAt = Date.now();
+    let entry: CompletedOperationLogEntry;
+    try {
+      const payload = (await readJson(await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(buildBody(phone))
+      }))) as { details: OperationDetails };
+      const logEntry = payload.details.log[0];
+      if (!logEntry || logEntry.status === "pending") {
+        throw new Error("OpenWA did not confirm the result for this number.");
+      }
+      entry = { ...logEntry, status: logEntry.status };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Failed to process this number.";
+      entry = { phone, wid: toWid(phone), status: "error", message };
+    }
+
+    report({ type: "processed", entry, durationMs: Date.now() - startedAt });
+  }
+  report({ type: "complete" });
 }
 
-function ResultDetails({ details }: { details: OperationDetails }) {
+function useProgressClock(startedAt: number, finishedAt?: number) {
+  const [now, setNow] = useState(startedAt);
+  useEffect(() => {
+    if (finishedAt !== undefined) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 250);
+    return () => window.clearInterval(timer);
+  }, [finishedAt, startedAt]);
+  return finishedAt ?? Math.max(startedAt, now);
+}
+
+function LoadingProgress({ message, startedAt }: { message: string; startedAt: number }) {
+  const now = useProgressClock(startedAt);
+  return (
+    <div className="operation-progress">
+      <div className="progress-heading">
+        <strong role="status">{message}</strong>
+        <span>{formatDuration(now - startedAt, false)} elapsed</span>
+      </div>
+      <progress className="progress-bar" aria-label={message} />
+      <span className="helper-text">Waiting for OpenWA to respond.</span>
+    </div>
+  );
+}
+
+function BatchProgress({ result }: { result: OperationResult }) {
+  const { details, progress } = result;
+  const now = Math.max(useProgressClock(progress.startedAt, progress.finishedAt), progress.phaseStartedAt);
+  const completed = details.added.length + details.failed.length;
+  const total = details.attempted.length;
+  const percent = total ? Math.floor(completed / total * 100) : 0;
+  const remaining = estimateRemaining(details, progress, now);
+  const waitMs = Math.max(0, (progress.waitUntil ?? now) - now);
+  const active = progress.finishedAt === undefined;
+
+  return (
+    <div className="operation-progress">
+      <div className="progress-heading">
+        <strong>{completed} of {total} processed</strong>
+        <strong>{percent}%</strong>
+      </div>
+      <progress className="progress-bar" value={completed} max={total || 1} aria-label="Numbers processed" />
+      <div className="progress-times">
+        <span>Elapsed <strong>{formatDuration(now - progress.startedAt, false)}</strong></span>
+        {remaining !== null ? <span>Remaining <strong>{remaining}</strong></span> : null}
+        {progress.phase === "complete" ? <span><strong>Finished</strong></span> : null}
+        {progress.phase === "interrupted" ? <span><strong>Incomplete</strong></span> : null}
+      </div>
+      {active && progress.phone ? (
+        <div className="progress-current">
+          <span>{progress.phase === "waiting" ? "Next number" : "Current number"}</span>
+          <strong>{progress.phone}</strong>
+          {progress.phase === "waiting" ? (
+            <span className="progress-countdown">{formatDuration(waitMs)} until next attempt</span>
+          ) : (
+            <span className="progress-countdown">{formatDuration(now - progress.phaseStartedAt, false)} on this number</span>
+          )}
+        </div>
+      ) : null}
+      {progress.phase === "interrupted" && progress.phone ? (
+        <div className="progress-current">
+          <span>Last tracked number</span>
+          <strong>{progress.phone}</strong>
+          <span className="progress-countdown">Result unconfirmed</span>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function ResultDetails({ details, successLabel }: { details: OperationDetails; successLabel: string }) {
   return (
     <div className="details-stack">
       <div className="inline-stats">
-        <span>Attempted: {details.attempted.length}</span>
-        <span>Added: {details.added.length}</span>
+        <span>{successLabel}: {details.added.length}</span>
         <span>Failed: {details.failed.length}</span>
+        <span>Pending: {details.attempted.length - details.added.length - details.failed.length}</span>
         {typeof details.intervalMs === "number" ? (
           <span>Safety interval: {(details.intervalMs / 1000).toFixed(details.intervalMs % 1000 === 0 ? 0 : 1)}s</span>
         ) : null}
@@ -159,7 +235,7 @@ function ResultDetails({ details }: { details: OperationDetails }) {
 
       <div className="preview-grid">
         <div className="preview-card">
-          <h3>Added</h3>
+          <h3>{successLabel}</h3>
           <div className="list-scroll">
             {details.added.length > 0 ? (
               <ul>
@@ -168,7 +244,7 @@ function ResultDetails({ details }: { details: OperationDetails }) {
                 ))}
               </ul>
             ) : (
-              <p className="empty-text">No numbers added yet.</p>
+              <p className="empty-text">No numbers {successLabel.toLowerCase()} yet.</p>
             )}
           </div>
         </div>
@@ -214,6 +290,16 @@ function ResultDetails({ details }: { details: OperationDetails }) {
   );
 }
 
+function OperationResultPanel({ result, successLabel }: { result: OperationResult; successLabel: string }) {
+  return (
+    <div className={`result ${result.type === "success" ? "result-success" : "result-error"}`}>
+      <p className="result-message" role="status">{result.message}</p>
+      <BatchProgress result={result} />
+      <ResultDetails details={result.details} successLabel={successLabel} />
+    </div>
+  );
+}
+
 export default function HomePage() {
   const [sessions, setSessions] = useState<OpenWASession[]>([]);
   const [groups, setGroups] = useState<OpenWAGroup[]>([]);
@@ -222,6 +308,7 @@ export default function HomePage() {
   const [messageSendIntervalMs, setMessageSendIntervalMs] = useState(MESSAGE_SEND_INTERVAL_MS_DEFAULT);
   const [openwaDocsUrl, setOpenWADocsUrl] = useState("");
   const [sessionLoadError, setSessionLoadError] = useState<string | null>(null);
+  const [groupLoadError, setGroupLoadError] = useState<string | null>(null);
   const [selectedSessionId, setSelectedSessionId] = useState("");
   const [selectedGroupId, setSelectedGroupId] = useState("");
   const [groupName, setGroupName] = useState("");
@@ -231,14 +318,19 @@ export default function HomePage() {
   const [messageText, setMessageText] = useState("");
   const [memberIntervalInput, setMemberIntervalInput] = useState("120");
   const [messageIntervalInput, setMessageIntervalInput] = useState("60");
-  const [createResult, setCreateResult] = useState<ResultState | null>(null);
-  const [addResult, setAddResult] = useState<ResultState | null>(null);
-  const [messageResult, setMessageResult] = useState<ResultState | null>(null);
+  const [createResult, setCreateResult] = useState<OperationResult | null>(null);
+  const [addResult, setAddResult] = useState<OperationResult | null>(null);
+  const [messageResult, setMessageResult] = useState<OperationResult | null>(null);
   const [loadingSessions, setLoadingSessions] = useState(true);
   const [loadingGroups, setLoadingGroups] = useState(false);
+  const [sessionsStartedAt, setSessionsStartedAt] = useState(() => Date.now());
+  const [groupsStartedAt, setGroupsStartedAt] = useState(0);
   const [submittingCreate, setSubmittingCreate] = useState(false);
   const [submittingAdd, setSubmittingAdd] = useState(false);
   const [submittingMessage, setSubmittingMessage] = useState(false);
+  const currentSession = useRef("");
+  const groupLoadId = useRef(0);
+  const sessionLoadId = useRef(0);
 
   const readySessions = sessions.filter((session) => session.status === "ready");
   const createPreview = parsePhoneInput(createInput, defaultPhoneCountry);
@@ -246,54 +338,24 @@ export default function HomePage() {
   const messagePreview = parsePhoneInput(messageInput, defaultPhoneCountry);
 
   useEffect(() => {
-    void (async () => {
-      try {
-        setLoadingSessions(true);
-        const payload = (await readJson(await fetch("/api/sessions"))) as {
-          sessions: OpenWASession[];
-          defaultPhoneCountry?: string;
-          memberAddIntervalMs?: number;
-          messageSendIntervalMs?: number;
-          openwaDocsUrl?: string;
-          loadError?: string | null;
-        };
-        setSessions(payload.sessions);
-        setDefaultPhoneCountry(payload.defaultPhoneCountry ?? "EG");
-        const memberInterval = payload.memberAddIntervalMs ?? MEMBER_ADD_INTERVAL_MS_DEFAULT;
-        const messageInterval = payload.messageSendIntervalMs ?? MESSAGE_SEND_INTERVAL_MS_DEFAULT;
-        setMemberAddIntervalMs(memberInterval);
-        setMessageSendIntervalMs(messageInterval);
-        setMemberIntervalInput(String(memberInterval / 1000));
-        setMessageIntervalInput(String(messageInterval / 1000));
-        setOpenWADocsUrl(payload.openwaDocsUrl ?? "");
-        setSessionLoadError(payload.loadError ?? null);
-
-        const firstReady = payload.sessions.find((session) => session.status === "ready");
-        if (firstReady) {
-          setSelectedSessionId(firstReady.id);
-        } else {
-          setSelectedSessionId("");
-          setGroups([]);
-          setSelectedGroupId("");
-        }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : "Failed to load sessions";
-        setCreateResult({ type: "error", message });
-      } finally {
-        setLoadingSessions(false);
-      }
-    })();
+    void refreshSessions();
   }, []);
 
   useEffect(() => {
+    currentSession.current = selectedSessionId;
     if (selectedSessionId) {
       void loadGroups(selectedSessionId);
+    } else {
+      groupLoadId.current += 1;
     }
   }, [selectedSessionId]);
 
   async function refreshSessions() {
+    const loadId = ++sessionLoadId.current;
     try {
       setLoadingSessions(true);
+      setSessionsStartedAt(Date.now());
+      setSessionLoadError(null);
       const payload = (await readJson(await fetch("/api/sessions"))) as {
         sessions: OpenWASession[];
         defaultPhoneCountry?: string;
@@ -302,6 +364,7 @@ export default function HomePage() {
         openwaDocsUrl?: string;
         loadError?: string | null;
       };
+      if (loadId !== sessionLoadId.current) return;
       setSessions(payload.sessions);
       setDefaultPhoneCountry(payload.defaultPhoneCountry ?? "EG");
       const memberInterval = payload.memberAddIntervalMs ?? MEMBER_ADD_INTERVAL_MS_DEFAULT;
@@ -324,23 +387,30 @@ export default function HomePage() {
       if (!payload.sessions.some((session) => session.status === "ready")) {
         setGroups([]);
         setSelectedGroupId("");
+        setLoadingGroups(false);
+        setGroupLoadError(null);
       }
     } catch (error) {
+      if (loadId !== sessionLoadId.current) return;
       const message = error instanceof Error ? error.message : "Failed to load sessions";
-      setCreateResult({ type: "error", message });
+      setSessionLoadError(message);
     } finally {
-      setLoadingSessions(false);
+      if (loadId === sessionLoadId.current) setLoadingSessions(false);
     }
   }
 
   async function loadGroups(sessionId: string) {
+    const loadId = ++groupLoadId.current;
     try {
       setLoadingGroups(true);
+      setGroupsStartedAt(Date.now());
+      setGroupLoadError(null);
       const payload = (await readJson(
         await fetch(`/api/groups?sessionId=${encodeURIComponent(sessionId)}`)
       )) as {
         groups: OpenWAGroup[];
       };
+      if (loadId !== groupLoadId.current) return;
       setGroups(payload.groups);
       setSelectedGroupId((current) => {
         if (payload.groups.some((group) => group.id === current)) {
@@ -350,291 +420,89 @@ export default function HomePage() {
         return payload.groups[0]?.id ?? "";
       });
     } catch (error) {
+      if (loadId !== groupLoadId.current) return;
       const message = error instanceof Error ? error.message : "Failed to load groups";
-      setAddResult({ type: "error", message });
+      setGroupLoadError(message);
       setGroups([]);
       setSelectedGroupId("");
     } finally {
-      setLoadingGroups(false);
+      if (loadId === groupLoadId.current) setLoadingGroups(false);
     }
   }
 
   async function handleCreateGroup() {
+    setSubmittingCreate(true);
+    const intervalMs = parseIntervalSeconds(memberIntervalInput, memberAddIntervalMs);
+    const report = createOperationReporter(
+      createPreview.valid, intervalMs, "Creating group...", "Group created.", "Added", setCreateResult
+    );
+
     try {
-      setSubmittingCreate(true);
-      const activeIntervalMs = parseIntervalSeconds(
-        memberIntervalInput,
-        memberAddIntervalMs
-      );
-      setCreateResult({
-        type: "success",
-        message: `Creating group and processing ${createPreview.valid.length} numbers...`,
-        details: buildPendingDetails(createPreview.valid)
-      });
-
-      const payload = await readJson(
-        await fetch("/api/groups", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({
-            sessionId: selectedSessionId,
-            name: groupName,
-            rawInput: createInput,
-            intervalMs: activeIntervalMs
-          })
+      const response = await fetch("/api/groups", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/x-ndjson" },
+        body: JSON.stringify({
+          sessionId: selectedSessionId,
+          name: groupName,
+          rawInput: createInput,
+          intervalMs
         })
-      );
-
-      setCreateResult({
-        type: "success",
-        message: `Group created. Added ${payload.details.added.length}, failed ${payload.details.failed.length}.`,
-        details: payload.details as OperationDetails
       });
+      if (!response.ok) await readJson(response);
+      await readOperationStream(response, report);
       setCreateInput("");
       setGroupName("");
-      await loadGroups(selectedSessionId);
+      if (currentSession.current === selectedSessionId) void loadGroups(selectedSessionId);
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Failed to create group";
-      setCreateResult({ type: "error", message });
+      report({ type: "error", error: error instanceof Error ? error.message : "Failed to create group" });
     } finally {
       setSubmittingCreate(false);
     }
   }
 
   async function handleAddParticipants() {
+    setSubmittingAdd(true);
+    const intervalMs = parseIntervalSeconds(memberIntervalInput, memberAddIntervalMs);
+    const report = createOperationReporter(
+      addPreview.valid, intervalMs, "Adding members...", "Participants processed.", "Added", setAddResult
+    );
+
     try {
-      setSubmittingAdd(true);
-      const activeIntervalMs = parseIntervalSeconds(
-        memberIntervalInput,
-        memberAddIntervalMs
+      await runRecipientBatch(
+        addPreview.valid,
+        intervalMs,
+        `/api/groups/${encodeURIComponent(selectedGroupId)}/participants`,
+        (phone) => ({ sessionId: selectedSessionId, rawInput: phone }),
+        "Adding and verifying member with OpenWA...",
+        report
       );
-      let currentDetails: OperationDetails = {
-        ...buildPendingDetails(addPreview.valid),
-        intervalMs: activeIntervalMs
-      };
-      setAddResult({
-        type: "success",
-        message: `Adding 0/${addPreview.valid.length} numbers...`,
-        details: currentDetails
-      });
-
-      const added: string[] = [];
-      const failed: OperationDetails["failed"] = [];
-      let completed = 0;
-
-      for (let index = 0; index < addPreview.valid.length; index += 1) {
-        const phone = addPreview.valid[index];
-        currentDetails = updatePendingEntry(currentDetails, phone, "pending", "Sending to OpenWA...");
-        setAddResult({
-          type: "success",
-          message: `Adding ${completed}/${addPreview.valid.length} numbers...`,
-          details: currentDetails
-        });
-
-        try {
-          const payload = (await readJson(
-            await fetch(`/api/groups/${encodeURIComponent(selectedGroupId)}/participants`, {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json"
-              },
-              body: JSON.stringify({
-                sessionId: selectedSessionId,
-                rawInput: phone
-              })
-            })
-          )) as {
-            details: OperationDetails;
-          };
-
-          const entry = payload.details.log[0];
-          if (payload.details.added.length > 0) {
-            added.push(phone);
-          }
-          if (payload.details.failed.length > 0) {
-            failed.push(...payload.details.failed);
-          }
-          currentDetails = {
-            attempted: addPreview.valid,
-            added: [...added],
-            failed: [...failed],
-            log: currentDetails.log.map((logEntry) =>
-              logEntry.phone === phone && entry
-                ? {
-                    ...logEntry,
-                    status: entry.status,
-                    message: entry.message
-                  }
-                : logEntry
-            ),
-            intervalMs: activeIntervalMs
-          };
-        } catch (error) {
-          const reason = error instanceof Error ? error.message : "Failed to add participant";
-          failed.push({
-            phone,
-            wid: `${phone}@c.us`,
-            reason
-          });
-          currentDetails = {
-            attempted: addPreview.valid,
-            added: [...added],
-            failed: [...failed],
-            log: currentDetails.log.map((logEntry) =>
-              logEntry.phone === phone
-                ? {
-                    ...logEntry,
-                    status: "error",
-                    message: reason
-                  }
-                : logEntry
-            ),
-            intervalMs: activeIntervalMs
-          };
-        }
-
-        completed += 1;
-        setAddResult({
-          type: failed.length > 0 ? "error" : "success",
-          message: `Processed ${completed}/${addPreview.valid.length}. Added ${added.length}, failed ${failed.length}.`,
-          details: currentDetails
-        });
-
-        if (index < addPreview.valid.length - 1) {
-          await sleep(activeIntervalMs);
-        }
-      }
-
-      setAddResult({
-        type: failed.length > 0 ? "error" : "success",
-        message: `Participants processed. Added ${added.length}, failed ${failed.length}.`,
-        details: currentDetails
-      });
       setAddInput("");
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Failed to add participants";
-      setAddResult({ type: "error", message });
+      report({ type: "error", error: error instanceof Error ? error.message : "Failed to add participants" });
     } finally {
       setSubmittingAdd(false);
     }
   }
 
   async function handleBatchMessageSend() {
+    setSubmittingMessage(true);
+    const intervalMs = parseIntervalSeconds(messageIntervalInput, messageSendIntervalMs);
+    const report = createOperationReporter(
+      messagePreview.valid, intervalMs, "Sending messages...", "Batch finished.", "Sent", setMessageResult
+    );
+
     try {
-      setSubmittingMessage(true);
-      const activeIntervalMs = parseIntervalSeconds(
-        messageIntervalInput,
-        messageSendIntervalMs
+      await runRecipientBatch(
+        messagePreview.valid,
+        intervalMs,
+        "/api/messages",
+        (phone) => ({ sessionId: selectedSessionId, rawInput: phone, text: messageText }),
+        "Sending message through OpenWA...",
+        report
       );
-      let currentDetails: OperationDetails = {
-        ...buildPendingDetails(messagePreview.valid),
-        intervalMs: activeIntervalMs
-      };
-      setMessageResult({
-        type: "success",
-        message: `Sending 0/${messagePreview.valid.length} messages...`,
-        details: currentDetails
-      });
-
-      const sent: string[] = [];
-      const failed: OperationDetails["failed"] = [];
-      let completed = 0;
-
-      for (let index = 0; index < messagePreview.valid.length; index += 1) {
-        const phone = messagePreview.valid[index];
-        currentDetails = updatePendingEntry(currentDetails, phone, "pending", "Sending message...");
-        setMessageResult({
-          type: "success",
-          message: `Sending ${completed}/${messagePreview.valid.length} messages...`,
-          details: currentDetails
-        });
-
-        try {
-          const payload = (await readJson(
-            await fetch("/api/messages", {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json"
-              },
-              body: JSON.stringify({
-                sessionId: selectedSessionId,
-                rawInput: phone,
-                text: messageText
-              })
-            })
-          )) as {
-            details: OperationDetails;
-          };
-
-          const entry = payload.details.log[0];
-          if (payload.details.added.length > 0) {
-            sent.push(phone);
-          }
-          if (payload.details.failed.length > 0) {
-            failed.push(...payload.details.failed);
-          }
-          currentDetails = {
-            attempted: messagePreview.valid,
-            added: [...sent],
-            failed: [...failed],
-            log: currentDetails.log.map((logEntry) =>
-              logEntry.phone === phone && entry
-                ? {
-                    ...logEntry,
-                    status: entry.status,
-                    message: entry.message
-                  }
-                : logEntry
-            ),
-            intervalMs: activeIntervalMs
-          };
-        } catch (error) {
-          const reason = error instanceof Error ? error.message : "Failed to send message";
-          failed.push({
-            phone,
-            wid: `${phone}@c.us`,
-            reason
-          });
-          currentDetails = {
-            attempted: messagePreview.valid,
-            added: [...sent],
-            failed: [...failed],
-            log: currentDetails.log.map((logEntry) =>
-              logEntry.phone === phone
-                ? {
-                    ...logEntry,
-                    status: "error",
-                    message: reason
-                  }
-                : logEntry
-            ),
-            intervalMs: activeIntervalMs
-          };
-        }
-
-        completed += 1;
-        setMessageResult({
-          type: failed.length > 0 ? "error" : "success",
-          message: `Processed ${completed}/${messagePreview.valid.length}. Sent ${sent.length}, failed ${failed.length}.`,
-          details: currentDetails
-        });
-
-        if (index < messagePreview.valid.length - 1) {
-          await sleep(activeIntervalMs);
-        }
-      }
-
-      setMessageResult({
-        type: failed.length > 0 ? "error" : "success",
-        message: `Batch finished. Sent ${sent.length}, failed ${failed.length}.`,
-        details: currentDetails
-      });
       setMessageInput("");
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Failed to send batch messages";
-      setMessageResult({ type: "error", message });
+      report({ type: "error", error: error instanceof Error ? error.message : "Failed to send batch messages" });
     } finally {
       setSubmittingMessage(false);
     }
@@ -676,13 +544,15 @@ export default function HomePage() {
         </p>
 
         <div className="stack">
-          {sessionLoadError ? (
+          {loadingSessions ? (
+            <LoadingProgress message="Loading sessions..." startedAt={sessionsStartedAt} />
+          ) : sessionLoadError ? (
             <div className="result result-error">
               OpenWA is not reachable from this app right now. {sessionLoadError}
             </div>
           ) : null}
 
-          {!sessionLoadError && readySessions.length === 0 ? (
+          {!loadingSessions && !sessionLoadError && readySessions.length === 0 ? (
             <div className="result">
               No ready session is available yet. Authenticate one in OpenWA first, then refresh
               sessions here.
@@ -730,10 +600,14 @@ export default function HomePage() {
                 className="select"
                 value={selectedSessionId}
                 onChange={(event) => {
-                  setSelectedSessionId(event.target.value);
+                  const sessionId = event.target.value;
+                  currentSession.current = sessionId;
+                  groupLoadId.current += 1;
+                  setSelectedSessionId(sessionId);
                   setGroups([]);
                   setSelectedGroupId("");
-                  setAddResult(null);
+                  setGroupLoadError(null);
+                  if (!sessionId) setLoadingGroups(false);
                 }}
                 disabled={loadingSessions || readySessions.length === 0}
               >
@@ -786,7 +660,8 @@ export default function HomePage() {
               />
               <p className="helper-text">
                 Recommended default: 120s. Warning below {MEMBER_ADD_INTERVAL_MS_MIN / 1000}s.
-                Limited to {MEMBER_BATCH_MAX} expected members per action.
+                Warning: adding more than {MEMBER_BATCH_WARNING_THRESHOLD} members per action may
+                increase the risk of account restrictions.
               </p>
             </div>
 
@@ -800,14 +675,14 @@ export default function HomePage() {
                   submittingCreate ||
                   !selectedSessionId ||
                   !groupName.trim() ||
-                  createPreview.valid.length === 0 ||
-                  createPreview.valid.length > MEMBER_BATCH_MAX
+                  createPreview.valid.length === 0
                 }
               >
                 {submittingCreate ? "Creating..." : "Create group"}
               </button>
               <button
                 className="button button-secondary"
+                disabled={submittingCreate}
                 onClick={() => {
                   setGroupName("");
                   setCreateInput("");
@@ -818,16 +693,7 @@ export default function HomePage() {
               </button>
             </div>
 
-            {createResult ? (
-              <div
-                className={`result ${
-                  createResult.type === "success" ? "result-success" : "result-error"
-                }`}
-              >
-                <p className="result-message">{createResult.message}</p>
-                {createResult.details ? <ResultDetails details={createResult.details} /> : null}
-              </div>
-            ) : null}
+            {createResult ? <OperationResultPanel result={createResult} successLabel="Added" /> : null}
           </div>
         </section>
 
@@ -858,10 +724,12 @@ export default function HomePage() {
                 ))}
               </select>
               {loadingGroups ? (
-                <p className="helper-text">Loading groups. This should fail fast if OpenWA stalls.</p>
+                <LoadingProgress message="Loading groups..." startedAt={groupsStartedAt} />
+              ) : groupLoadError ? (
+                <p className="result result-error" role="status">{groupLoadError}</p>
               ) : null}
-              {!loadingGroups && selectedSessionId && groups.length === 0 ? (
-                <p className="helper-text">No groups loaded for this session, or OpenWA timed out while listing them.</p>
+              {!loadingGroups && !groupLoadError && selectedSessionId && groups.length === 0 ? (
+                <p className="helper-text">No groups found for this session.</p>
               ) : null}
             </div>
 
@@ -889,7 +757,8 @@ export default function HomePage() {
               />
               <p className="helper-text">
                 Recommended default: 120s. Warning below {MEMBER_ADD_INTERVAL_MS_MIN / 1000}s.
-                Limited to {MEMBER_BATCH_MAX} expected members per action.
+                Warning: adding more than {MEMBER_BATCH_WARNING_THRESHOLD} members per action may
+                increase the risk of account restrictions.
               </p>
             </div>
 
@@ -903,14 +772,14 @@ export default function HomePage() {
                   submittingAdd ||
                   !selectedSessionId ||
                   !selectedGroupId ||
-                  addPreview.valid.length === 0 ||
-                  addPreview.valid.length > MEMBER_BATCH_MAX
+                  addPreview.valid.length === 0
                 }
               >
                 {submittingAdd ? "Adding..." : "Add members"}
               </button>
               <button
                 className="button button-secondary"
+                disabled={submittingAdd}
                 onClick={() => {
                   setAddInput("");
                   setAddResult(null);
@@ -920,16 +789,7 @@ export default function HomePage() {
               </button>
             </div>
 
-            {addResult ? (
-              <div
-                className={`result ${
-                  addResult.type === "success" ? "result-success" : "result-error"
-                }`}
-              >
-                <p className="result-message">{addResult.message}</p>
-                {addResult.details ? <ResultDetails details={addResult.details} /> : null}
-              </div>
-            ) : null}
+            {addResult ? <OperationResultPanel result={addResult} successLabel="Added" /> : null}
           </div>
         </section>
       </div>
@@ -996,6 +856,7 @@ export default function HomePage() {
             </button>
             <button
               className="button button-secondary"
+              disabled={submittingMessage}
               onClick={() => {
                 setMessageInput("");
                 setMessageText("");
@@ -1007,16 +868,7 @@ export default function HomePage() {
             </button>
           </div>
 
-          {messageResult ? (
-            <div
-              className={`result ${
-                messageResult.type === "success" ? "result-success" : "result-error"
-              }`}
-            >
-              <p className="result-message">{messageResult.message}</p>
-              {messageResult.details ? <ResultDetails details={messageResult.details} /> : null}
-            </div>
-          ) : null}
+          {messageResult ? <OperationResultPanel result={messageResult} successLabel="Sent" /> : null}
         </div>
       </section>
     </main>

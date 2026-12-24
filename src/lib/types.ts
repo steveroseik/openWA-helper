@@ -63,6 +63,17 @@ export type OperationDetails = {
   intervalMs?: number;
 };
 
+export type CompletedOperationLogEntry = OperationLogEntry & {
+  status: "success" | "error";
+};
+
+export type OperationProgressEvent =
+  | { type: "processing"; phone: string; message: string }
+  | { type: "waiting"; phone: string; delayMs: number }
+  | { type: "processed"; entry: CompletedOperationLogEntry; durationMs: number }
+  | { type: "complete"; details?: OperationDetails }
+  | { type: "error"; error: string };
+
 export type ApiErrorPayload = {
   error: string;
 };

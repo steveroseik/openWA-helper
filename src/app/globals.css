@@ -239,6 +239,69 @@ button {
   border-color: rgba(159, 45, 45, 0.25);
 }
 
+.operation-progress {
+  display: grid;
+  gap: 9px;
+  min-width: 0;
+  padding: 12px;
+  background: rgba(13, 107, 79, 0.05);
+  border: 1px solid rgba(13, 107, 79, 0.18);
+  border-radius: 12px;
+}
+
+.result > .operation-progress {
+  margin-top: 12px;
+}
+
+.progress-heading,
+.progress-times {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.progress-heading strong {
+  color: var(--accent-strong);
+}
+
+.progress-bar {
+  display: block;
+  width: 100%;
+  height: 12px;
+  accent-color: var(--accent);
+}
+
+.progress-times,
+.progress-current {
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
+.progress-times strong,
+.progress-current strong {
+  color: var(--text);
+}
+
+.progress-current {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+
+.progress-current strong {
+  overflow-wrap: anywhere;
+}
+
+.progress-countdown {
+  grid-column: 1 / -1;
+  color: var(--accent-strong);
+}
+
 .inline-stats {
   display: flex;
   flex-wrap: wrap;

@@ -5,7 +5,6 @@ import {
   getMemberAddIntervalMs
 } from "@/lib/config";
 import { parsePhoneInput, toWid } from "@/lib/phone-parser";
-import { MEMBER_BATCH_MAX } from "@/lib/safety";
 import { OperationDetails, OperationFailure, OperationLogEntry } from "@/lib/types";
 import { NextRequest, NextResponse } from "next/server";
 
@@ -52,13 +51,6 @@ export async function POST(request: NextRequest, context: RouteContext) {
     const preview = parsePhoneInput(body.rawInput ?? "", getDefaultPhoneCountry());
     if (preview.valid.length === 0) {
       return NextResponse.json({ error: "No valid numbers found" }, { status: 400 });
-    }
-
-    if (preview.valid.length > MEMBER_BATCH_MAX) {
-      return NextResponse.json(
-        { error: `For account safety, group actions are limited to ${MEMBER_BATCH_MAX} numbers at a time.` },
-        { status: 400 }
-      );
     }
 
     const intervalMs = getMemberAddIntervalMs();
